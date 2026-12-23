@@ -18,6 +18,7 @@ import {
 } from '../utils/validators.js';
 import { authMiddleware, getJwtSecret } from '../middleware/authMiddleware.js';
 import { errorHandler, notFoundHandler } from '../middleware/errorMiddleware.js';
+import { getSslConfig } from '../config/db.js';
 import { buildTaskQueryParts, taskModel } from '../models/taskModel.js';
 import { userModel } from '../models/userModel.js';
 import app from '../server.js';
@@ -453,6 +454,143 @@ describe('Express HTTP integration tests (mocked DB models, no live MySQL requir
       updateMock.mock.restore();
       patchMock.mock.restore();
       deleteMock.mock.restore();
+    }
+  });
+});
+
+describe('Render + TiDB Cloud production hardening', () => {
+  let server;
+  let baseUrl;
+  let port;
+
+  before(async () => {
+    await new Promise((resolve) => {
+      server = http.createServer(app);
+      server.listen(0, '127.0.0.1', () => {
+        port = server.address().port;
+        baseUrl = `http://127.0.0.1:${port}`;
+        resolve();
+      });
+    });
+  });
+
+  after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  test('getJwtSecret throws in production when JWT_SECRET is unset or whitespace', () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevSecret = process.env.JWT_SECRET;
+
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.JWT_SECRET;
+      assert.throws(() => getJwtSecret(), /JWT_SECRET/);
+
+      process.env.JWT_SECRET = '   ';
+      assert.throws(() => getJwtSecret(), /JWT_SECRET/);
+
+      process.env.JWT_SECRET = 'prod_secret_123';
+      assert.equal(getJwtSecret(), 'prod_secret_123');
+    } finally {
+      if (prevNodeEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prevNodeEnv;
+      }
+      if (prevSecret === undefined) {
+        delete process.env.JWT_SECRET;
+      } else {
+        process.env.JWT_SECRET = prevSecret;
+      }
+    }
+  });
+
+  test('getSslConfig returns TLSv1.2 config when DB_SSL is true and undefined otherwise', () => {
+    const prevDbSsl = process.env.DB_SSL;
+
+    try {
+      process.env.DB_SSL = 'true';
+      assert.deepEqual(getSslConfig(), {
+        minVersion: 'TLSv1.2',
+        rejectUnauthorized: true
+      });
+
+      process.env.DB_SSL = 'false';
+      assert.equal(getSslConfig(), undefined);
+
+      delete process.env.DB_SSL;
+      assert.equal(getSslConfig(), undefined);
+    } finally {
+      if (prevDbSsl === undefined) {
+        delete process.env.DB_SSL;
+      } else {
+        process.env.DB_SSL = prevDbSsl;
+      }
+    }
+  });
+
+  test('/api CORS allows no-Origin, same-origin, and CLIENT_URL origins, rejects unknown origins with 403, and skips non-/api routes', async () => {
+    const prevClientUrl = process.env.CLIENT_URL;
+    const prevNodeEnv = process.env.NODE_ENV;
+
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.CLIENT_URL = 'https://app.taskflow.test, https://staging.taskflow.test';
+
+      // 1. No Origin header -> allowed
+      const noOriginRes = await fetch(`${baseUrl}/api/health`);
+      assert.equal(noOriginRes.status, 200);
+
+      // 2. Same-origin via direct host -> allowed
+      const sameOriginRes = await fetch(`${baseUrl}/api/health`, {
+        headers: { Origin: `http://127.0.0.1:${port}` }
+      });
+      assert.equal(sameOriginRes.status, 200);
+      assert.equal(sameOriginRes.headers.get('access-control-allow-origin'), `http://127.0.0.1:${port}`);
+
+      // 3. Same-origin via reverse proxy forwarded headers -> allowed
+      const proxiedSameOriginRes = await fetch(`${baseUrl}/api/health`, {
+        headers: {
+          Origin: 'https://taskflow.onrender.com',
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'taskflow.onrender.com'
+        }
+      });
+      assert.equal(proxiedSameOriginRes.status, 200);
+      assert.equal(proxiedSameOriginRes.headers.get('access-control-allow-origin'), 'https://taskflow.onrender.com');
+
+      // 4. Configured CLIENT_URL origin -> allowed
+      const allowedClientRes = await fetch(`${baseUrl}/api/health`, {
+        headers: { Origin: 'https://staging.taskflow.test' }
+      });
+      assert.equal(allowedClientRes.status, 200);
+      assert.equal(allowedClientRes.headers.get('access-control-allow-origin'), 'https://staging.taskflow.test');
+
+      // 5. Unknown origin on /api -> rejected with 403
+      const blockedRes = await fetch(`${baseUrl}/api/health`, {
+        headers: { Origin: 'https://evil.example.com' }
+      });
+      assert.equal(blockedRes.status, 403);
+      const blockedBody = await blockedRes.json();
+      assert.match(blockedBody.message, /CORS origin not allowed/);
+
+      // 6. Non-/api route with unknown Origin -> NOT rejected by /api CORS middleware
+      const nonApiRes = await fetch(`${baseUrl}/non-api-route`, {
+        headers: { Origin: 'https://evil.example.com' }
+      });
+      assert.equal(nonApiRes.status, 404);
+    } finally {
+      if (prevClientUrl === undefined) {
+        delete process.env.CLIENT_URL;
+      } else {
+        process.env.CLIENT_URL = prevClientUrl;
+      }
+      if (prevNodeEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prevNodeEnv;
+      }
     }
   });
 });

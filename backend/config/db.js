@@ -12,12 +12,22 @@ if (!/^[a-zA-Z0-9_]+$/.test(DB_NAME)) {
   throw new Error(`Invalid DB_NAME "${DB_NAME}". Only letters, numbers, and underscores are allowed.`);
 }
 
+export function getSslConfig() {
+  if (process.env.DB_SSL === 'true') {
+    return { minVersion: 'TLSv1.2', rejectUnauthorized: true };
+  }
+  return undefined;
+}
+
+const sslConfig = getSslConfig();
+
 export const pool = mysql.createPool({
   host: DB_HOST,
   port: DB_PORT,
   user: DB_USER,
   password: DB_PASSWORD,
   database: DB_NAME,
+  ...(sslConfig ? { ssl: sslConfig } : {}),
   waitForConnections: true,
   connectionLimit: 10,
   queueLimit: 0
@@ -57,11 +67,13 @@ const CREATE_TASKS_TABLE_SQL = `
  * and demo user + 7 sample tasks when demo@taskflow.com does not yet exist.
  */
 export async function initDatabase() {
+  const runtimeSslConfig = getSslConfig();
   const bootstrapConnection = await mysql.createConnection({
     host: DB_HOST,
     port: DB_PORT,
     user: DB_USER,
-    password: DB_PASSWORD
+    password: DB_PASSWORD,
+    ...(runtimeSslConfig ? { ssl: runtimeSslConfig } : {})
   });
 
   try {

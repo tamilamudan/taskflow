@@ -1,7 +1,11 @@
 import jwt from 'jsonwebtoken';
 
 export function getJwtSecret() {
-  return process.env.JWT_SECRET || 'taskflow_dev_jwt_secret_change_in_production';
+  const secret = typeof process.env.JWT_SECRET === 'string' ? process.env.JWT_SECRET.trim() : '';
+  if (process.env.NODE_ENV === 'production' && !secret) {
+    throw new Error('JWT_SECRET environment variable must be set in production.');
+  }
+  return secret || 'taskflow_dev_jwt_secret_change_in_production';
 }
 
 export function authMiddleware(req, res, next) {
